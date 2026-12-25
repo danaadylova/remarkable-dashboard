@@ -1,0 +1,4 @@
+pillow>=11,<14
+icalendar>=6,<7
+recurring-ical-events>=3,<4
+requests>=2.32,<3

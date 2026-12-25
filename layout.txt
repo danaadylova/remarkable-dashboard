@@ -1,0 +1,10 @@
+# The screen is a grid: 6 columns across, 6 rows down. Each line places one block.
+# Move or resize a block by changing its numbers. Delete a line to remove that block.
+#
+# block     column  row  width  height
+date        1       1    2      2
+weather     1       3    2      2
+rain        1       5    2      1
+uv          1       6    2      1
+today       3       1    4      2
+week        3       3    4      4

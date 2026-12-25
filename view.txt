@@ -1,0 +1,3 @@
+# Which look to use: almanac, meridian or vignette, or "surprise" for a different one each day.
+# Older looks still work too: cards, paper, clothesline, window, journal, poster
+almanac

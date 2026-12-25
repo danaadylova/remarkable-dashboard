@@ -35,7 +35,7 @@ def get_weather(latlon):
     return fetch("https://api.open-meteo.com/v1/forecast", params={
         "latitude": lat.strip(), "longitude": lon.strip(), "timezone": str(TZ), "forecast_days": DAYS_AHEAD,
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max",
-        "hourly": "precipitation_probability"}).json()
+        "hourly": "precipitation_probability,temperature_2m"}).json()
 
 
 def summarize(j, now):
@@ -51,6 +51,9 @@ def summarize(j, now):
     level = "Extreme" if uv >= 11 else "Very high" if uv >= 8 else "High" if uv >= 6 else ""
     w = dict(hi=round(d["temperature_2m_max"]), lo=round(d["temperature_2m_min"]), pct=pct,
              uv=f"UV {uv} {level}".strip(), uv_tip="Wear sunscreen" if level else "Moderate sun" if uv >= 3 else "Gentle sun today")
+    temps = j["hourly"].get("temperature_2m") or []
+    w["hours"] = [(int(t[11:13]), temp, p or 0) for t, temp, p in
+                  zip(j["hourly"]["time"], temps, j["hourly"]["precipitation_probability"]) if t[:10] == day and temp is not None]
     if d["uv_index_max"] is None:
         w |= dict(uv="UV", uv_tip="Not available")
     if pct >= JACKET_AT:
@@ -114,8 +117,8 @@ def events(raw, today, now, birthday=False):
 
 # ---------- drawing ----------
 class Screen:
-    def __init__(self):
-        self.im = Image.new("L", (W, H), PAGE)
+    def __init__(self, w=W, h=H, bg=PAGE):
+        self.im = Image.new("L", (w, h), bg)
         self.d = ImageDraw.Draw(self.im)
         self.cache = {}
 
@@ -130,23 +133,23 @@ class Screen:
             s = s.rstrip() + "…"
         self.d.text((x, y), s, font=f, fill=c, anchor=a)
 
-    def art(self, x, y, z, units, draw):
+    def art(self, x, y, z, units, draw, bg=255):
         k = 6
-        c = Image.new("L", (z * k, z * k), 255)
+        c = Image.new("L", (z * k, z * k), bg)
         draw(ImageDraw.Draw(c), z * k / units)
         self.im.paste(c.resize((z, z), Image.LANCZOS), (x, y))
 
-    def cake(self, x, y):
+    def cake(self, x, y, z=44, f=0, bg=255):
         def draw(q, u):
-            def r(a, b, e, g, rad=0, f=0):
+            def r(a, b, e, g, rad=0, f=f):
                 q.rounded_rectangle((a*u, b*u, e*u, g*u), rad*u, fill=f)
             for cx in (12, 22, 32):
-                q.ellipse(((cx-2.4)*u, u, (cx+2.4)*u, 8*u), fill=0)
+                q.ellipse(((cx-2.4)*u, u, (cx+2.4)*u, 8*u), fill=f)
                 r(cx-1.5, 9.5, cx+1.5, 18)
-            r(4, 18, 40, 40, 4); r(4, 27, 40, 30, 0, 255); r(0, 40, 44, 43.5, 1.5)
-        self.art(x, y - 39, 44, 44, draw)
+            r(4, 18, 40, 40, 4); r(4, 27, 40, 30, 0, bg); r(0, 40, 44, 43.5, 1.5)
+        self.art(x, y - round(z*.89), z, 44, draw, bg)
 
-    def icon(self, kind, x, y, z=190):
+    def icon(self, kind, x, y, z=190, bg=255):
         def draw(q, u):
             def el(cx, cy, r, f=0):
                 q.ellipse(((cx-r)*u, (cy-r)*u, (cx+r)*u, (cy+r)*u), fill=f)
@@ -166,7 +169,7 @@ class Screen:
             if kind == "rain":
                 for cx in (30, 51, 72):
                     ln(cx, 78, cx-6, 92)
-        self.art(x, y, z, 100, draw)
+        self.art(x, y, z, 100, draw, bg)
 
 
 # Little pictures, drawn on a 100 x 100 grid
@@ -204,9 +207,8 @@ def small_sun(q, u):
         q.line(((50+31*c)*u, (50+31*n)*u, (50+42*c)*u, (50+42*n)*u), fill=0, width=int(5*u))
 
 
-def scenery(kind, w, h):
+def scenery(kind, w, h, k=3, out=None):
     """Hills and pines under today's sky."""
-    k = 3
     im = Image.new("L", (w*k, h*k), {"sun": 240, "cloud": 204, "rain": 190}[kind])
     q = ImageDraw.Draw(im)
     def el(cx, cy, rx, ry, f):
@@ -233,7 +235,7 @@ def scenery(kind, w, h):
             hw, top = (26 - 6*i)*z, ty - (30 + 22*i)*z
             poly(60, (tx-hw, top+30*z), (tx, top-8*z), (tx+hw, top+30*z))
     el(w*.55, h+150, w*.95, 212, 60)                        # foreground
-    return im.resize((w, h), Image.LANCZOS)
+    return im.resize(out or (w, h), Image.LANCZOS)
 
 
 # Each block draws itself inside the box (left, top, right, bottom) it is given.
@@ -246,7 +248,7 @@ def block_date(s, box, c):
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, w*3-1, h*3-1), RADIUS*3, fill=255)
         kind = c["weather"]["icon"] if c["weather"] else "cloud"
         s.im.paste(scenery(kind, w, h), (l, t), mask.resize((w, h), Image.LANCZOS))
-        s.t(r - PAD, b - 18, "Updated " + ("" if c["drawn"].date() == now.date() else c["drawn"].strftime("%a ")) + clock(c["drawn"]), R, 27, 235, "rs")
+        s.t(r - PAD, b - 18, updated(c), R, 27, 235, "rs")
     s.t(l + PAD, t + 96, now.strftime("%A"), B, 82, maxw=w-2*PAD)
     s.t(l + PAD, t + 156, now.strftime("%B ") + str(now.day), B, 46, 50)
 
@@ -363,9 +365,23 @@ def read_layout(text):
     return out
 
 
-def draw(now, weather, days, notes, layout=None, drawn=None):
-    s = Screen()
+def updated(c):
+    day = "" if c["drawn"].date() == c["now"].date() else c["drawn"].strftime("%a ")
+    return "Updated " + day + clock(c["drawn"])
+
+
+def draw(now, weather, days, notes, layout=None, drawn=None, view=None):
+    import views
     ctx = dict(now=now, drawn=drawn or now, weather=weather, days=days, notes=notes)
+    name = view or views.chosen()
+    if name == "surprise":
+        names = list(views.QUIET)
+        name = names[now.date().toordinal() % len(names)]
+    return cards(ctx, layout) if name == "cards" else {**views.VIEWS, **views.QUIET}[name](ctx)
+
+
+def cards(ctx, layout=None):
+    s = Screen()
     cw = (W - 2*EDGE - (COLS-1)*GUTTER) / COLS
     ch = (H - 2*EDGE - (ROWS-1)*GUTTER) / ROWS
     for name, c, r, w, h in read_layout(layout or (Path(__file__).parent / "layout.txt").read_text()):
@@ -422,6 +438,7 @@ def seal(png, out):
 
 if __name__ == "__main__":
     read_layout((Path(__file__).parent / "layout.txt").read_text())   # layout mistakes get a clear message
+    import views; views.chosen()
     try:
         main(sys.argv[1])
     except Exception as e:

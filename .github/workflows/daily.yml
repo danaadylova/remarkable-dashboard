@@ -1,10 +1,8 @@
 name: daily
 on:
   workflow_dispatch:
-  schedule:            # UTC. Several tries, because GitHub can start late or skip one.
-    - cron: "17 10 * * *"
-    - cron: "17 11 * * *"
-    - cron: "17 12 * * *"
+  schedule:            # UTC. GitHub can be hours late, so each run draws today and the next two days.
+    - cron: "23 */3 * * *"
 permissions:
   contents: write
   actions: write
@@ -18,18 +16,18 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - run: pip install -q -r requirements.txt
-      - run: mkdir out && python render.py out/screen.enc
+      - run: mkdir out && python render.py out
         env:
           CALENDAR_URL: ${{ secrets.CALENDAR_URL }}
           BIRTHDAY_URL: ${{ secrets.BIRTHDAY_URL }}
           LATLON: ${{ secrets.LATLON }}
           SCREEN_KEY: ${{ secrets.SCREEN_KEY }}
-      - name: Publish encrypted picture (keeps only the latest)
+      - name: Publish encrypted pictures (keeps only the latest)
         env: {TOKEN: "${{ github.token }}"}
         run: |
           cd out
           git init -q -b screen
-          git add screen.enc
+          git add *.enc
           git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -qm "daily screen"
           git push -qf "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY" screen
       - name: Stop GitHub pausing the schedule after 60 quiet days

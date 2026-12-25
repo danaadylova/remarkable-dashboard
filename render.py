@@ -2,13 +2,14 @@
 
 Public repos have public logs, so nothing here may print event names or links.
 """
-import datetime as dt, hashlib, math, os, re, subprocess, sys, unicodedata
+import datetime as dt, hashlib, io, math, os, re, subprocess, sys, unicodedata
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import icalendar, recurring_ical_events, requests
 from PIL import Image, ImageDraw, ImageFont
 
 TZ = ZoneInfo(os.environ.get("TIMEZONE") or "America/Los_Angeles")
+DAYS_AHEAD = 3   # today and the next two, so a late or skipped GitHub run does no harm
 JACKET_AT = 40   # % chance of rain that triggers "Take a jacket"
 BUTTONS = "right"  # which side the tablet's buttons are on when it stands sideways
 W, H, GRAY, EDGE, GUTTER, PAD, COLS, ROWS = 1872, 1404, 85, 48, 24, 38, 6, 6
@@ -29,28 +30,32 @@ def clock(t):
 
 
 # ---------- weather ----------
-def get_weather(latlon, now):
+def get_weather(latlon):
     lat, lon = latlon.split(",")
-    j = fetch("https://api.open-meteo.com/v1/forecast", params={
-        "latitude": lat.strip(), "longitude": lon.strip(), "timezone": str(TZ), "forecast_days": 1,
+    return fetch("https://api.open-meteo.com/v1/forecast", params={
+        "latitude": lat.strip(), "longitude": lon.strip(), "timezone": str(TZ), "forecast_days": DAYS_AHEAD,
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max",
         "hourly": "precipitation_probability"}).json()
-    return summarize(j, now)
 
 
 def summarize(j, now):
-    d = {k: v[0] for k, v in j["daily"].items()}
+    """now: the day to describe, and the hour from which rain still matters."""
+    day = now.date().isoformat()
+    i = j["daily"]["time"].index(day)
+    d = {k: v[i] for k, v in j["daily"].items()}
     # only hours still ahead matter to someone reading this in the morning
     hours = [(int(t[11:13]), p or 0) for t, p in
-             zip(j["hourly"]["time"], j["hourly"]["precipitation_probability"]) if int(t[11:13]) >= max(6, now.hour)]
+             zip(j["hourly"]["time"], j["hourly"]["precipitation_probability"]) if t[:10] == day and int(t[11:13]) >= max(6, now.hour)]
     pct = round(max((p for _, p in hours), default=d["precipitation_probability_max"] or 0))
     uv = math.floor((d["uv_index_max"] or 0) + 0.5)
     level = "Extreme" if uv >= 11 else "Very high" if uv >= 8 else "High" if uv >= 6 else ""
     w = dict(hi=round(d["temperature_2m_max"]), lo=round(d["temperature_2m_min"]), pct=pct,
              uv=f"UV {uv} {level}".strip(), uv_tip="Wear sunscreen" if level else "Moderate sun" if uv >= 3 else "Gentle sun today")
+    if d["uv_index_max"] is None:
+        w |= dict(uv="UV", uv_tip="Not available")
     if pct >= JACKET_AT:
         first = next((h for h, p in hours if p >= JACKET_AT), 6)
-        when = "this morning" if first <= 8 else "after " + dt.time(first).strftime("%I %p").lstrip("0")
+        when = "this morning" if first <= 8 else "after noon" if first == 12 else "after " + dt.time(first).strftime("%I %p").lstrip("0")
         return w | dict(icon="rain", head="Take a jacket", text=f"Rain {when} · {pct}%")
     sunny = d["weather_code"] in (0, 1)
     return w | dict(icon="sun" if sunny else "cloud", head="Sunny" if sunny else "Cloudy",
@@ -241,7 +246,7 @@ def block_date(s, box, c):
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, w*3-1, h*3-1), RADIUS*3, fill=255)
         kind = c["weather"]["icon"] if c["weather"] else "cloud"
         s.im.paste(scenery(kind, w, h), (l, t), mask.resize((w, h), Image.LANCZOS))
-        s.t(r - PAD, b - 18, "Updated " + clock(now), R, 27, 235, "rs")
+        s.t(r - PAD, b - 18, "Updated " + ("" if c["drawn"].date() == now.date() else c["drawn"].strftime("%a ")) + clock(c["drawn"]), R, 27, 235, "rs")
     s.t(l + PAD, t + 96, now.strftime("%A"), B, 82, maxw=w-2*PAD)
     s.t(l + PAD, t + 156, now.strftime("%B ") + str(now.day), B, 46, 50)
 
@@ -268,7 +273,7 @@ def picture_card(s, box, art, head, text):
     if art:
         s.art(l + PAD - 10, mid - 52, 104, 100, art)
     s.t(x, mid - 4, head, B, 48, maxw=r-x-20)
-    s.t(x, mid + 48, text, R, 38, GRAY, maxw=r-x-20)
+    s.t(x, mid + 48, text, R, 35, GRAY, maxw=r-x-20)
 
 
 def block_rain(s, box, c):
@@ -358,9 +363,9 @@ def read_layout(text):
     return out
 
 
-def draw(now, weather, days, notes, layout=None):
+def draw(now, weather, days, notes, layout=None, drawn=None):
     s = Screen()
-    ctx = dict(now=now, weather=weather, days=days, notes=notes)
+    ctx = dict(now=now, drawn=drawn or now, weather=weather, days=days, notes=notes)
     cw = (W - 2*EDGE - (COLS-1)*GUTTER) / COLS
     ch = (H - 2*EDGE - (ROWS-1)*GUTTER) / ROWS
     for name, c, r, w, h in read_layout(layout or (Path(__file__).parent / "layout.txt").read_text()):
@@ -385,21 +390,27 @@ def attempt(name, fn, notes, note):
 
 
 def main(out):
-    now, notes, days = dt.datetime.now(TZ), [], {}
-    weather = attempt("weather", lambda: get_weather(os.environ["LATLON"], now), [], "")
+    drawn, notes = dt.datetime.now(TZ), []
+    forecast = attempt("weather", lambda: get_weather(os.environ["LATLON"]), [], "")
     # CALENDAR_URL holds one link per line
-    feeds = [(u, False, "A calendar could not be loaded today") for u in os.environ.get("CALENDAR_URL", "").split()]
-    feeds += [(u, True, "Birthdays could not be loaded today") for u in os.environ.get("BIRTHDAY_URL", "").split()]
-    for n, (url, bday, note) in enumerate(feeds, 1):
-        got = attempt(f"calendar {n}", lambda: events(fetch(url).content, now.date(), now, bday), notes, note)
-        for k, v in (got or {}).items():
-            have = days.setdefault(k, [])
-            have.extend(e for e in v if e not in have)     # same event on two calendars: show once
-    notes = list(dict.fromkeys(notes))
-    tmp = Path("screen.png")
-    upright(draw(now, weather, days, notes)).save(tmp)
-    seal(tmp.read_bytes(), out)
-    print("screen drawn")
+    feeds = [(u, False, "A calendar could not be loaded") for u in os.environ.get("CALENDAR_URL", "").split()]
+    feeds += [(u, True, "Birthdays could not be loaded") for u in os.environ.get("BIRTHDAY_URL", "").split()]
+    raw = [(attempt(f"calendar {n}", lambda: fetch(url).content, notes, note), bday, note)
+           for n, (url, bday, note) in enumerate(feeds, 1)]
+    for ahead in range(DAYS_AHEAD):
+        day = drawn.date() + dt.timedelta(days=ahead)
+        now = dt.datetime.combine(day, dt.time(6), TZ) if ahead else drawn
+        mine, days = list(notes), {}
+        weather = attempt("forecast", lambda: summarize(forecast, now), [], "") if forecast else None
+        for n, (data, bday, note) in enumerate(raw, 1):
+            got = data and attempt(f"calendar {n}", lambda: events(data, day, now, bday), mine, note)
+            for k, v in (got or {}).items():
+                have = days.setdefault(k, [])
+                have.extend(e for e in v if e not in have)     # same event on two calendars: show once
+        png = io.BytesIO()
+        upright(draw(now, weather, days, list(dict.fromkeys(mine)), drawn=drawn)).save(png, "PNG")
+        seal(png.getvalue(), f"{out}/{day}.enc")
+    print(f"{DAYS_AHEAD} screens drawn")
 
 
 def seal(png, out):
